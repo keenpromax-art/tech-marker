@@ -42,12 +42,12 @@ def get_candles(symbol: str, tf: str, demo: bool = False, max_bars: int | None =
     return df
 
 
-def get_htf(symbol: str, tf: str, demo: bool = False) -> pd.DataFrame | None:
+def get_htf(symbol: str, tf: str, demo: bool = False, max_bars: int | None = 600) -> pd.DataFrame | None:
     htf = TIMEFRAMES[tf]["htf"]
     if not htf:
         return None
     try:
-        return get_candles(symbol, htf, demo, max_bars=600)
+        return get_candles(symbol, htf, demo, max_bars=max_bars)
     except data.DataError:
         return None
 

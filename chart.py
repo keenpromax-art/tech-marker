@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from levels import Analysis, nearest
+from levels import Analysis, nearest, volume_profile, vwap, fair_value_gaps, order_blocks
 
 _LIB = (Path(__file__).parent / "assets" / "lightweight-charts.standalone.production.js").read_text()
 
@@ -126,9 +126,23 @@ def build_payload(df: pd.DataFrame, an: Analysis, opts: dict) -> dict:
             if len(df) >= n:
                 emas[str(n)] = [{"time": times[i], "value": round(float(v), 6)} for i, v in enumerate(s.to_numpy())]
 
+    vp, vwap_pts, fvgs, obs = None, [], [], []
+    if opts.get("volume_profile"):
+        vp = volume_profile(df)
+    if opts.get("vwap"):
+        vs = vwap(df, intraday=bool(opts.get("intraday")))
+        vwap_pts = [{"time": times[i], "value": round(float(v), 6)} for i, v in enumerate(vs.to_numpy())]
+    if opts.get("fvg_ob"):
+        for g in fair_value_gaps(df):
+            if not g.filled:
+                fvgs.append({"low": g.low, "high": g.high, "start": g.i, "side": g.side})
+        for b in order_blocks(df, an.swings):
+            if not b.broken:
+                obs.append({"low": b.low, "high": b.high, "start": b.i, "side": b.side})
+
     return {"candles": candles, "volume": volume if opts.get("volume", True) else [],
             "zones": zones, "liq": liq, "fib": fib, "markers": markers, "emas": emas,
-            "areas": areas, "plan": plan,
+            "areas": areas, "plan": plan, "vp": vp, "vwap": vwap_pts, "fvgs": fvgs, "obs": obs,
             "intraday": bool(opts.get("intraday")), "theme": opts.get("theme", "dark"),
             "key": opts.get("key", "chart"), "title": opts.get("title", ""), "decimals": opts.get("decimals", 2)}
 
@@ -161,7 +175,11 @@ const C = {
   sup: [38,166,154], res: [239,83,80], htf: [129,140,248],
   bsl: '#f59e0b', ssl: '#38bdf8', swept: '#64748b',
   fib: dark ? 'rgba(167,139,250,0.55)' : 'rgba(124,58,237,0.55)',
-  period: dark ? '#64748b' : '#9ca3af'
+  period: dark ? '#64748b' : '#9ca3af',
+  vwap: dark ? '#eab308' : '#b45309',
+  fvgBull: [38,166,154], fvgBear: [239,83,80],
+  obBull: [56,189,248], obBear: [245,158,11],
+  vp: [96,165,250], vpDim: [100,116,139]
 };
 const el = document.getElementById('chart');
 const fmt = p => p == null ? '' : p.toLocaleString(undefined, {minimumFractionDigits: D.decimals, maximumFractionDigits: D.decimals});
@@ -190,6 +208,11 @@ for (const [n, pts] of Object.entries(D.emas)) {
   const s = chart.addLineSeries({ color: emaCol[n] || '#888', lineWidth: 1,
     priceLineVisible: false, lastValueVisible: n === '50', crosshairMarkerVisible: false, title: 'EMA ' + n });
   s.setData(pts);
+}
+if (D.vwap.length) {
+  const s = chart.addLineSeries({ color: C.vwap, lineWidth: 1, lineStyle: 2,
+    priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false, title: 'VWAP' });
+  s.setData(D.vwap);
 }
 // Levels as thin price lines: labels only for liquidity & period levels (fibs stay unlabelled
 // and dotted, so the price axis never stacks up).
@@ -225,6 +248,8 @@ function draw() {
   const paneW = ts.width();
   ctx.save(); ctx.beginPath(); ctx.rect(0, 0, paneW, h); ctx.clip();
   ctx.font = '11px -apple-system,Segoe UI,Roboto,Arial';
+  drawFvgOb(ts, paneW);
+  drawVolumeProfile(paneW);
   for (const z of D.zones) {
     const y1 = series.priceToCoordinate(z.high), y2 = series.priceToCoordinate(z.low);
     if (y1 === null || y2 === null) continue;
@@ -253,6 +278,54 @@ function draw() {
   drawPlan(ts, paneW);
   drawAreas(paneW, h - ts.height());
   ctx.restore();
+}
+// Fair value gaps & order blocks: soft bands starting at the candle that formed them
+function drawFvgOb(ts, paneW) {
+  const bands = [];
+  for (const g of D.fvgs) bands.push({ ...g, base: g.side === 'bullish' ? C.fvgBull : C.fvgBear, kind: 'FVG' });
+  for (const b of D.obs) bands.push({ ...b, base: b.side === 'bullish' ? C.obBull : C.obBear, kind: 'OB' });
+  for (const b of bands) {
+    const y1 = series.priceToCoordinate(b.high), y2 = series.priceToCoordinate(b.low);
+    if (y1 === null || y2 === null) continue;
+    let x = ts.logicalToCoordinate(b.start); if (x === null) x = 0;
+    x = Math.max(x, 0);
+    const top = Math.min(y1, y2), hh = Math.max(2, Math.abs(y2 - y1));
+    ctx.fillStyle = rgba(b.base, b.kind === 'FVG' ? 0.07 : 0.08);
+    ctx.fillRect(x, top, paneW - x, hh);
+    ctx.strokeStyle = rgba(b.base, 0.30); ctx.lineWidth = 1;
+    ctx.setLineDash(b.kind === 'FVG' ? [2, 3] : [6, 3]);
+    ctx.strokeRect(x + 0.5, top + 0.5, paneW - x - 1, hh);
+    ctx.setLineDash([]);
+  }
+}
+// Volume profile histogram pinned to the right edge with the POC line
+function drawVolumeProfile(paneW) {
+  if (!D.vp || !D.vp.bars.length) return;
+  const maxPct = Math.max(...D.vp.bars.map(b => b.pct)) || 1;
+  const maxW = Math.min(paneW * 0.13, 110);
+  for (const b of D.vp.bars) {
+    const y1 = series.priceToCoordinate(b.high), y2 = series.priceToCoordinate(b.low);
+    if (y1 === null || y2 === null) continue;
+    const top = Math.min(y1, y2), hh = Math.max(1, Math.abs(y2 - y1) - 1);
+    const w = Math.max(1, (b.pct / maxPct) * maxW);
+    ctx.fillStyle = rgba(C.vp, b.value ? 0.32 : 0.13);
+    ctx.fillRect(paneW - w, top, w, hh);
+  }
+  const yPoc = series.priceToCoordinate(D.vp.poc);
+  if (yPoc !== null) {
+    ctx.strokeStyle = rgba(C.vp, 0.55); ctx.lineWidth = 1; ctx.setLineDash([4, 4]);
+    ctx.beginPath(); ctx.moveTo(0, yPoc); ctx.lineTo(paneW, yPoc); ctx.stroke();
+    ctx.setLineDash([]);
+    if (D.vp.va_low !== undefined) {
+      const yVA = series.priceToCoordinate(D.vp.va_low), yVH = series.priceToCoordinate(D.vp.va_high);
+      if (yVA !== null && yVH !== null) {
+        ctx.fillStyle = rgba(C.vp, 0.5);
+        ctx.font = '600 10px -apple-system,Segoe UI,Roboto,Arial';
+        ctx.fillText('POC ' + fmt(D.vp.poc), paneW - 96, (yVA + yVH) / 2 + 4);
+        ctx.font = '11px -apple-system,Segoe UI,Roboto,Arial';
+      }
+    }
+  }
 }
 // Resting liquidity: a small dot on every candle that formed the level
 function drawLiquidity(ts, paneW) {
@@ -316,8 +389,13 @@ const lg = document.getElementById('legend');
 function legend(c) {
   if (!c) c = D.candles[D.candles.length - 1];
   const ch = c.close - c.open, col = ch >= 0 ? '#26a69a' : '#ef5350';
+  let extra = '';
+  if (D.vwap.length) extra += `<span class="k" style="background:${C.vwap}"></span>VWAP`;
+  if (D.vp) extra += `<span class="k" style="background:${rgba(C.vp,.6)}"></span>volume profile`;
+  if (D.fvgs.length) extra += `<span class="k" style="background:${rgba(C.fvgBull,.6)}"></span><span class="k" style="background:${rgba(C.fvgBear,.6)};margin-left:0"></span>FVG`;
+  if (D.obs.length) extra += `<span class="k" style="background:${rgba(C.obBull,.6)}"></span><span class="k" style="background:${rgba(C.obBear,.6)};margin-left:0"></span>order block`;
   lg.innerHTML = `<b>${D.title}</b> &nbsp;O <span style="color:${col}">${fmt(c.open)}</span> H <span style="color:${col}">${fmt(c.high)}</span> L <span style="color:${col}">${fmt(c.low)}</span> C <span style="color:${col}">${fmt(c.close)}</span>` +
-    `<br><span class="k" style="background:${rgba(C.sup,.7)}"></span>support<span class="k" style="background:${rgba(C.res,.7)}"></span>resistance<span class="k" style="background:${rgba(C.htf,.7)}"></span>higher TF<span class="k" style="background:${C.bsl}"></span>BSL<span class="k" style="background:${C.ssl}"></span>SSL<span class="k" style="background:${C.period}"></span>PD/PW/PM`;
+    `<br><span class="k" style="background:${rgba(C.sup,.7)}"></span>support<span class="k" style="background:${rgba(C.res,.7)}"></span>resistance<span class="k" style="background:${rgba(C.htf,.7)}"></span>higher TF<span class="k" style="background:${C.bsl}"></span>BSL<span class="k" style="background:${C.ssl}"></span>SSL<span class="k" style="background:${C.period}"></span>PD/PW/PM` + extra;
 }
 legend();
 chart.subscribeCrosshairMove(p => { const d = p && p.seriesData ? p.seriesData.get(series) : null; legend(d); });

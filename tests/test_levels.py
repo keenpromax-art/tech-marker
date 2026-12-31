@@ -99,6 +99,20 @@ def test_equal_highs_and_sweep():
     assert any(p.side == "BSL" and p.status == "swept" for p in lvl)
 
 
+@pytest.mark.parametrize("bars, status, event", [
+    ([(109, 108)], "resting", None),
+    ([(111, 109)], "swept", 1),
+    ([(111, 109), (112, 109)], "swept", 1),
+    ([(111, 109), (109, 108), (113, 112)], "taken", 3),      # swept first, closed beyond later
+    ([(113, 112), (109, 108)], "taken", 1),
+])
+def test_level_status_both_sides(bars, status, event):
+    df = pd.DataFrame([(110, 109)] + bars, columns=["High", "Close"]).assign(Low=100.0)
+    assert L._check_level(df, 110, "BSL", 0) == (status, event)
+    mirrored = pd.DataFrame({"Low": 220 - df["High"], "Close": 220 - df["Close"], "High": 120.0})
+    assert L._check_level(mirrored, 110, "SSL", 0) == (status, event)
+
+
 def test_period_levels_intraday():
     idx = pd.DatetimeIndex([t for d in ("2026-12-22", "2026-12-23", "2026-12-24")
                             for t in pd.date_range(f"{d} 09:15", f"{d} 15:25", freq="5min")])
@@ -191,3 +205,121 @@ def test_combine_intraday_45m_aligns_to_open():
 def test_analyze_rejects_tiny_data():
     with pytest.raises(ValueError):
         L.analyze(ohlc_from_path(np.linspace(1, 2, 10)))
+
+
+# ---------------------------------------------------------------- chart points
+def test_liquidity_levels_know_the_candles_that_formed_them():
+    df = ohlc_from_path(range_market(4))
+    for p in L.equal_levels(df, L.find_swings(df, 3)) + L.period_levels(df, intraday=False):
+        assert len(p.touch_times) == p.count
+        col = "High" if p.side == "BSL" else "Low"
+        assert all(abs(df.loc[t, col] - p.price) < 0.5 for t in p.touch_times)
+
+
+@pytest.mark.parametrize("bars, expected", [
+    ([], "waiting"),
+    ([(104, 101)], "waiting"),
+    ([(106, 101)], "open"),
+    ([(106, 101), (116, 104)], "target hit"),
+    ([(106, 101), (104, 94)], "stopped"),
+    ([(104, 94), (120, 100)], "cancelled"),
+    ([(116, 94)], "stopped"),                    # one candle covers everything: assume the worse
+])
+def test_setup_status_long_and_short(bars, expected):
+    df = pd.DataFrame([(103, 100)] + bars, columns=["High", "Low"])
+    assert L.setup_status(df, 0, "long", 105, 95, 115) == expected
+    mirrored = pd.DataFrame({"High": 200 - df["Low"], "Low": 200 - df["High"]})
+    assert L.setup_status(mirrored, 0, "short", 95, 105, 85) == expected
+
+
+def test_chart_payload_has_buy_sell_points():
+    from chart import build_payload
+    df = D.demo("TEST", "1d", n=500)
+    an = L.analyze(df)
+    mk = lambda grade, status: L.Setup(df.index[-3], "Hammer", "long", 105.0, 95.0, 125.0, 2.0, grade, [], status)
+    texts = lambda p: [m["text"] for m in p["markers"]]
+    an.setups = [mk("A", "waiting"), mk("C", "waiting")]
+    p = build_payload(df, an, {"buy_sell": True})
+    assert texts(p) == ["BUY A (waiting)"] and p["plan"]["entry"] == 105.0
+    assert all(a["high"] < an.price if a["side"] == "buy" else a["low"] > an.price for a in p["areas"])
+    assert "BUY C (waiting)" in texts(build_payload(df, an, {"buy_sell": True, "buy_sell_weak": True}))
+    an.setups = [mk("A", "stopped")]
+    p = build_payload(df, an, {"buy_sell": True})
+    assert p["plan"] is None and texts(p) == [""]      # finished setups keep a small unlabelled arrow
+    off = build_payload(df, an, {})
+    assert not off["areas"] and not off["markers"]
+
+
+# ---------------------------------------------------------------- FVG, OB, profile, VWAP
+def test_fair_value_gap_bullish_and_filled():
+    idx = pd.date_range("2026-01-01", periods=6, freq="B")
+    df = pd.DataFrame({
+        "Open":  [10, 10, 10.5, 13.5, 14.5, 12.0],
+        "High":  [10.5, 10.5, 14.0, 15.0, 15.5, 13.0],
+        "Low":   [9.5, 9.5, 10.5, 12.5, 13.5, 9.0],
+        "Close": [10, 10, 13.5, 14.5, 15.0, 10.0],
+        "Volume": 1000.0,
+    }, index=idx)
+    gaps = L.fair_value_gaps(df)
+    bull = [g for g in gaps if g.side == "bullish"]
+    assert bull and bull[0].low == 10.5 and bull[0].high == 12.5
+    assert bull[0].filled                       # last candle traded back through the gap
+    # truncate before the fill -> unfilled
+    assert not L.fair_value_gaps(df.iloc[:5])[0].filled
+
+
+def test_order_block_supply_when_price_drops_and_holds():
+    idx = pd.date_range("2026-01-01", periods=7, freq="B")
+    df = pd.DataFrame({
+        "Open":  [10, 10, 19, 18, 16, 14, 13],
+        "High":  [10.5, 10.5, 20, 18.5, 16.5, 14.5, 13.5],
+        "Low":   [9.5, 9.5, 18, 16, 14, 12.5, 12],
+        "Close": [10, 10, 18.5, 16.5, 14.5, 13, 12.5],
+        "Volume": 1000.0,
+    }, index=idx)
+    sw = [L.Swing(2, idx[2], 20.0, "high")]
+    obs = L.order_blocks(df, sw)
+    assert len(obs) == 1 and obs[0].side == "bearish"
+    assert obs[0].high == 20.0 and obs[0].low == 18.0 and not obs[0].broken
+
+
+def test_volume_profile_and_vwap():
+    idx = pd.date_range("2026-01-01", periods=40, freq="B")
+    df = pd.DataFrame({"Open": 10, "High": 11, "Low": 9, "Close": 10, "Volume": 100.0}, index=idx)
+    vp = L.volume_profile(df, bins=8)
+    assert vp is not None
+    assert 9 <= vp["va_low"] <= vp["va_high"] <= 11
+    assert 9 <= vp["poc"] <= 11
+    assert abs(sum(b["pct"] for b in vp["bars"]) - 1) < 1e-6
+    # VWAP resets per session on intraday frames
+    idx2 = pd.date_range("2026-01-01 09:15", periods=2, freq="15min").append(
+        pd.date_range("2026-01-02 09:15", periods=2, freq="15min"))
+    px = [10, 10, 20, 20]
+    df2 = pd.DataFrame({"Open": px, "High": px, "Low": px, "Close": px, "Volume": 100.0}, index=idx2)
+    vw_intra = L.vwap(df2, intraday=True)
+    assert abs(vw_intra.iloc[-1] - 20) < 1e-9          # day 2 reset
+    assert abs(L.vwap(df2, intraday=False).iloc[-1] - 15) < 1e-9
+
+
+def test_summary_brief_mentions_setup_and_levels():
+    from summary import brief
+    df = D.demo("TEST", "1d", n=500)
+    an = L.analyze(df)
+    an.setups = [L.Setup(df.index[-3], "Hammer", "long", 105.0, 95.0, 125.0, 3.0, "A", [], "waiting")]
+    b = brief(an)
+    assert b["tone"] in ("bullish", "bearish", "neutral")
+    assert b["headline"] and len(b["lines"]) >= 3
+    text = " ".join(b["lines"])
+    assert "Latest setup: Hammer BUY" in text and "RSI" in text
+
+
+def test_chart_payload_includes_profile_vwap_and_fvg_ob():
+    from chart import build_payload
+    df = D.demo("TEST", "1d", n=500)
+    an = L.analyze(df)
+    p = build_payload(df, an, {"volume_profile": True, "vwap": True, "fvg_ob": True})
+    assert p["vp"] is not None and p["vp"]["bars"]
+    assert len(p["vwap"]) == len(df)
+    assert isinstance(p["fvgs"], list) and isinstance(p["obs"], list)
+    off = build_payload(df, an, {})
+    assert off["vp"] is None and off["vwap"] == [] and off["fvgs"] == [] and off["obs"] == []

@@ -16,10 +16,10 @@ import pandas as pd
 # ----------------------------------------------------------------------------
 def atr(df: pd.DataFrame, n: int = 14) -> pd.Series:
     """Wilder's Average True Range."""
-    h, l, c = df["High"], df["Low"], df["Close"]
-    prev_c = c.shift(1)
-    tr = pd.concat([h - l, (h - prev_c).abs(), (l - prev_c).abs()], axis=1).max(axis=1)
-    return tr.ewm(alpha=1 / n, adjust=False, min_periods=1).mean()
+    h, l, c = (df[k].to_numpy(dtype=float) for k in ("High", "Low", "Close"))
+    prev_c = np.r_[np.nan, c[:-1]]
+    tr = np.fmax(h - l, np.fmax(np.abs(h - prev_c), np.abs(l - prev_c)))
+    return pd.Series(tr, index=df.index).ewm(alpha=1 / n, adjust=False, min_periods=1).mean()
 
 
 def ema(s: pd.Series, n: int) -> pd.Series:
@@ -86,6 +86,7 @@ class LiquidityLevel:
     status: str = "resting"   # resting | swept | taken
     event_time: pd.Timestamp | None = None
     count: int = 1
+    touch_times: list = field(default_factory=list)   # candles that formed the level
 
 
 @dataclass
@@ -119,6 +120,7 @@ class Setup:
     rr: float | None
     grade: str
     reasons: list = field(default_factory=list)
+    status: str = "waiting"   # waiting | open | target hit | stopped | cancelled
 
 
 # ----------------------------------------------------------------------------
@@ -172,15 +174,15 @@ def structure_trend(swings: list[Swing]) -> str:
 # ----------------------------------------------------------------------------
 # Support / resistance zones
 # ----------------------------------------------------------------------------
-def _reaction(df: pd.DataFrame, s: Swing, a: np.ndarray, look: int = 10) -> float:
+def _reaction(high: np.ndarray, low: np.ndarray, s: Swing, a: np.ndarray, look: int = 10) -> float:
     """How far price moved away from the pivot in the next `look` bars, in ATRs."""
-    j = min(len(df), s.i + 1 + look)
+    j = min(len(high), s.i + 1 + look)
     if j <= s.i + 1:
         return 0.0
     if s.kind == "high":
-        move = s.price - df["Low"].iloc[s.i + 1:j].min()
+        move = s.price - low[s.i + 1:j].min()
     else:
-        move = df["High"].iloc[s.i + 1:j].max() - s.price
+        move = high[s.i + 1:j].max() - s.price
     return float(max(move, 0) / max(a[s.i], 1e-12))
 
 
@@ -194,6 +196,7 @@ def build_zones(df: pd.DataFrame, swings: list[Swing], tol_atr: float = 0.5,
     tol = tol_atr * cur_atr
     price = float(df["Close"].iloc[-1])
     n = len(df)
+    high, low = df["High"].to_numpy(), df["Low"].to_numpy()
     vol = df["Volume"].to_numpy(dtype=float)
     med_vol = float(np.nanmedian(vol)) if np.nanmedian(vol) > 0 else 1.0
 
@@ -215,7 +218,7 @@ def build_zones(df: pd.DataFrame, swings: list[Swing], tol_atr: float = 0.5,
         pad = max(0.0, 0.15 * cur_atr - (hi - lo)) / 2
         lo, hi = lo - pad, hi + pad
         touches = len(cl)
-        react = float(np.mean([_reaction(df, s, a) for s in cl]))
+        react = float(np.mean([_reaction(high, low, s, a) for s in cl]))
         last_i = max(s.i for s in cl)
         recency = float(np.exp(-(n - 1 - last_i) / max(n / 3, 1)))
         volrel = float(np.mean([vol[s.i] for s in cl]) / med_vol) if med_vol else 1.0
@@ -272,13 +275,19 @@ def nearest(zones: list[Zone], price: float, role: str) -> Zone | None:
 # Liquidity
 # ----------------------------------------------------------------------------
 def _check_level(df: pd.DataFrame, level: float, side: str, after_i: int):
-    """Return (status, event_time). Sweep = wick beyond then close back; taken = close beyond."""
+    """Return (status, event_time) for a level, looking at candles after `after_i`.
+
+    taken = some candle closed beyond the level (event = that candle). This wins even
+    when the level was swept earlier. swept = only wicks went beyond (event = first one)."""
     seg = df.iloc[after_i + 1:]
-    for t, row in seg.iterrows():
-        if side == "BSL" and row["High"] > level:
-            return ("swept", t) if row["Close"] < level else ("taken", t)
-        if side == "SSL" and row["Low"] < level:
-            return ("swept", t) if row["Close"] > level else ("taken", t)
+    if side == "BSL":
+        wick, close = seg["High"] > level, seg["Close"] > level
+    else:
+        wick, close = seg["Low"] < level, seg["Close"] < level
+    if close.any():
+        return ("taken", close.idxmax())
+    if wick.any():
+        return ("swept", wick.idxmax())
     return ("resting", None)
 
 
@@ -306,7 +315,7 @@ def equal_levels(df: pd.DataFrame, swings: list[Swing], eq_atr: float = 0.15,
                 # ignore pools already run through *between* the touches
                 status, et = _check_level(df, lvl, side, last_i)
                 out.append(LiquidityLevel(lvl, side, f"equal {kind}s", min(g.time for g in grp),
-                                          status, et, len(grp)))
+                                          status, et, len(grp), sorted(g.time for g in grp)))
     return out
 
 
@@ -340,9 +349,12 @@ def period_levels(df: pd.DataFrame, intraday: bool) -> list[LiquidityLevel]:
         start_pos = int(np.argmax(per == cur))
         for side, col, fn, label in (("BSL", "High", "max", f"prev {name} high"),
                                      ("SSL", "Low", "min", f"prev {name} low")):
-            lvl = float(getattr(df.loc[prev_mask, col], fn)())
+            prev_bars = df.loc[prev_mask, col]
+            lvl = float(getattr(prev_bars, fn)())
+            made_at = prev_bars.idxmax() if side == "BSL" else prev_bars.idxmin()
             status, et = _check_level(df, lvl, side, start_pos - 1)
-            out.append(LiquidityLevel(lvl, side, label, df.index[start_pos], status, et))
+            out.append(LiquidityLevel(lvl, side, label, df.index[start_pos], status, et,
+                                      touch_times=[made_at]))
     return out
 
 
@@ -516,6 +528,26 @@ def position_size(capital: float, risk_pct: float, entry: float, stop: float,
             "actual_risk": round(qty * per_unit, 2), "position_value": round(qty * entry, 2)}
 
 
+def setup_status(df: pd.DataFrame, i: int, side: str, entry: float, stop: float,
+                 target: float | None) -> str:
+    """What happened to a setup after its signal candle `i`.
+
+    waiting = entry not reached yet; open = entry reached, still running;
+    cancelled = price passed the stop before the entry. When one candle covers
+    both the stop and the entry or target, the order is unknown, so assume the worse."""
+    long = side == "long"
+    entered = False
+    for hi, lo in zip(df["High"].iloc[i + 1:], df["Low"].iloc[i + 1:]):
+        hit_entry = hi >= entry if long else lo <= entry
+        hit_stop = lo <= stop if long else hi >= stop
+        entered = entered or hit_entry
+        if hit_stop:
+            return "stopped" if entered else "cancelled"
+        if entered and target is not None and (hi >= target if long else lo <= target):
+            return "target hit"
+    return "open" if entered else "waiting"
+
+
 def grade_setups(df: pd.DataFrame, patterns: list[Pattern], zones: list[Zone],
                  trend: str, recent: int = 15) -> list[Setup]:
     a = atr(df).to_numpy()
@@ -567,8 +599,143 @@ def grade_setups(df: pd.DataFrame, patterns: list[Pattern], zones: list[Zone],
             grade = "B"
         out.append(Setup(p.time, p.name, side, round(float(entry), 4), round(float(stop), 4),
                          None if target is None else round(float(target), 4),
-                         None if rr is None else round(float(rr), 2), grade, reasons))
+                         None if rr is None else round(float(rr), 2), grade, reasons,
+                         setup_status(df, p.i, side, entry, stop, target)))
     return out
+
+
+# ----------------------------------------------------------------------------
+# Fair value gaps, order blocks, volume profile, VWAP
+# ----------------------------------------------------------------------------
+@dataclass
+class FVG:
+    i: int
+    time: pd.Timestamp
+    low: float
+    high: float
+    side: str           # "bullish" | "bearish"
+    filled: bool = False
+
+
+@dataclass
+class OrderBlock:
+    i: int
+    time: pd.Timestamp
+    low: float
+    high: float
+    side: str           # "bullish" (demand) | "bearish" (supply)
+    touched: bool = False
+    broken: bool = False
+
+
+def fair_value_gaps(df: pd.DataFrame, min_atr: float = 0.25, lookback: int = 120,
+                    max_keep: int = 8) -> list[FVG]:
+    """3-candle imbalances: a gap between candle i-2 and candle i that price has not
+    fully closed (bullish: low[i] > high[i-2]; bearish mirrored)."""
+    if len(df) < 3:
+        return []
+    a = atr(df).to_numpy()
+    h, l = df["High"].to_numpy(), df["Low"].to_numpy()
+    out: list[FVG] = []
+    for i in range(max(2, len(df) - lookback), len(df)):
+        if l[i] - h[i - 2] >= min_atr * a[i]:
+            low, high, side = float(h[i - 2]), float(l[i]), "bullish"
+        elif h[i] - l[i - 2] <= -min_atr * a[i]:
+            low, high, side = float(h[i]), float(l[i - 2]), "bearish"
+        else:
+            continue
+        filled = bool((l[i + 1:] <= low).any()) if side == "bullish" else bool((h[i + 1:] >= high).any())
+        out.append(FVG(i, df.index[i], low, high, side, filled))
+    return out[-max_keep:]
+
+
+def order_blocks(df: pd.DataFrame, swings: list[Swing], lookback: int = 120,
+                 move_atr: float = 1.5, max_keep: int = 8) -> list[OrderBlock]:
+    """Swing candle kept as supply/demand when price moved away strongly and never
+    closed through it. A light-weight proxy, not full ICT order-block logic."""
+    if len(df) < 3:
+        return []
+    a = atr(df).to_numpy()
+    h, l, c = (df[k].to_numpy() for k in ("High", "Low", "Close"))
+    n = len(df)
+    out: list[OrderBlock] = []
+    for s in swings:
+        if s.i < max(1, n - lookback) or s.i >= n - 1:
+            continue
+        j = min(n, s.i + 6)
+        if s.kind == "high":
+            move = s.price - l[s.i + 1:j].min()
+            if move < move_atr * a[s.i]:
+                continue
+            touched = bool((h[s.i + 1:] >= l[s.i]).any())
+            broken = bool((c[s.i + 1:] > h[s.i]).any())
+            side = "bearish"
+        else:
+            move = h[s.i + 1:j].max() - s.price
+            if move < move_atr * a[s.i]:
+                continue
+            touched = bool((l[s.i + 1:] <= h[s.i]).any())
+            broken = bool((c[s.i + 1:] < l[s.i]).any())
+            side = "bullish"
+        out.append(OrderBlock(s.i, s.time, float(l[s.i]), float(h[s.i]), side, touched, broken))
+    live = [b for b in out if not b.broken]
+    return sorted(live, key=lambda b: b.i)[-max_keep:]
+
+
+def volume_profile(df: pd.DataFrame, bins: int = 24, lookback: int = 200,
+                   value_pct: float = 0.7) -> dict | None:
+    """Volume by price over the last `lookback` candles with POC and value area."""
+    seg = df.tail(lookback)
+    if seg.empty:
+        return None
+    lo, hi = float(seg["Low"].min()), float(seg["High"].max())
+    if not np.isfinite(lo) or not np.isfinite(hi) or hi <= lo:
+        return None
+    edges = np.linspace(lo, hi, bins + 1)
+    vols = np.zeros(bins)
+    for h, l, v in zip(seg["High"].to_numpy(), seg["Low"].to_numpy(), seg["Volume"].to_numpy(dtype=float)):
+        if v <= 0:
+            continue
+        i0 = int(np.clip(np.searchsorted(edges, l, side="right") - 1, 0, bins - 1))
+        i1 = int(np.clip(np.searchsorted(edges, h, side="right") - 1, 0, bins - 1))
+        vols[i0:i1 + 1] += v / (i1 - i0 + 1)
+    total = float(vols.sum())
+    if total <= 0:
+        return None
+    poc_i = int(np.argmax(vols))
+    lo_i = hi_i = poc_i
+    acc = float(vols[poc_i])
+    while acc < value_pct * total and (lo_i > 0 or hi_i < bins - 1):
+        up = float(vols[hi_i + 1]) if hi_i < bins - 1 else -1.0
+        dn = float(vols[lo_i - 1]) if lo_i > 0 else -1.0
+        if up >= dn:
+            hi_i += 1
+            acc += up
+        else:
+            lo_i -= 1
+            acc += dn
+    return {
+        "poc": float((edges[poc_i] + edges[poc_i + 1]) / 2),
+        "va_low": float(edges[lo_i]),
+        "va_high": float(edges[hi_i + 1]),
+        "bars": [{"low": float(edges[k]), "high": float(edges[k + 1]),
+                  "pct": round(float(vols[k] / total), 4), "value": lo_i <= k <= hi_i}
+                 for k in range(bins)],
+    }
+
+
+def vwap(df: pd.DataFrame, intraday: bool = False) -> pd.Series:
+    """Volume-weighted average price; resets each session on intraday charts."""
+    tp = (df["High"] + df["Low"] + df["Close"]) / 3
+    vol = df["Volume"].astype(float).clip(lower=0)
+    if intraday:
+        day = df.index.normalize()
+        pv = (tp * vol).groupby(day).cumsum()
+        cv = vol.groupby(day).cumsum()
+    else:
+        pv = (tp * vol).cumsum()
+        cv = vol.cumsum()
+    return (pv / cv.replace(0, np.nan)).fillna(tp).astype(float)
 
 
 # ----------------------------------------------------------------------------
@@ -594,11 +761,10 @@ class Analysis:
     ema: dict
 
 
-def analyze(df: pd.DataFrame, htf_df: pd.DataFrame | None = None, *, swing_len: int = 5,
-            zone_tol_atr: float = 0.5, max_zones: int = 4, fib_thresh_atr: float = 3.0,
-            intraday: bool = False, liq_per_side: int = 3) -> Analysis:
-    if len(df) < 30:
-        raise ValueError("Need at least 30 candles to analyse.")
+def find_zones(df: pd.DataFrame, htf_df: pd.DataFrame | None = None, swing_len: int = 5,
+               zone_tol_atr: float = 0.5, max_zones: int = 4) -> tuple[list, list, list]:
+    """Labelled swings, chart zones and higher-timeframe zones as of the last candle.
+    Shared by the chart and the backtest so both follow the same rules."""
     swings = label_structure(find_swings(df, swing_len))
     zones = build_zones(df, swings, zone_tol_atr, max_zones)
     htf_zones = []
@@ -610,6 +776,15 @@ def analyze(df: pd.DataFrame, htf_df: pd.DataFrame | None = None, *, swing_len: 
         for z in htf_zones:
             z.role = "resistance" if z.low > p else "support" if z.high < p else "at price"
         mark_confluence(zones, htf_zones)
+    return swings, zones, htf_zones
+
+
+def analyze(df: pd.DataFrame, htf_df: pd.DataFrame | None = None, *, swing_len: int = 5,
+            zone_tol_atr: float = 0.5, max_zones: int = 4, fib_thresh_atr: float = 3.0,
+            intraday: bool = False, liq_per_side: int = 3) -> Analysis:
+    if len(df) < 30:
+        raise ValueError("Need at least 30 candles to analyse.")
+    swings, zones, htf_zones = find_zones(df, htf_df, swing_len, zone_tol_atr, max_zones)
     liq = relevant_liquidity(df, equal_levels(df, swings), per_side=liq_per_side) + period_levels(df, intraday)
     fib = auto_fib(df, fib_thresh_atr)
     structure = structure_trend(swings)

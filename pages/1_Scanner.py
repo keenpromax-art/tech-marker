@@ -8,9 +8,11 @@ from config import TIMEFRAMES, WATCHLISTS, DISCLAIMER
 from data import DataError
 from levels import nearest
 import services as sv
+import ui
 
 st.set_page_config(page_title="Scanner · Auto TA", page_icon="🔎", layout="wide")
-st.title("🔎 Watchlist scanner")
+ui.setup()
+st.title("Watchlist scanner")
 st.caption("Runs the chart's analysis on every symbol and ranks setups. Click a row, then "
            "**Open chart** to see it.")
 

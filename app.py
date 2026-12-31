@@ -5,17 +5,21 @@ Run:  streamlit run app.py
 from __future__ import annotations
 
 import datetime as dt
+import html as _html
 import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 
 from config import TIMEFRAMES, DEFAULT_TF, QUICK_PICKS, DISCLAIMER
 from data import DataError
-from levels import nearest, position_size
+from levels import nearest, position_size, fair_value_gaps, order_blocks, volume_profile
 from chart import build_html
+from summary import brief
 import services as sv
+import ui
 
 st.set_page_config(page_title="Auto TA Chart", page_icon="📈", layout="wide")
+ui.setup()
 
 # ---------------------------------------------------------------------------
 # Sidebar
@@ -39,11 +43,18 @@ with st.sidebar:
     show = {
         "zones": st.toggle("Support / resistance zones", True),
         "htf_zones": st.toggle("Higher-timeframe zones", True),
+        "buy_sell": st.toggle("Buy / sell points", True,
+                              help="BUY / SELL arrows from the graded setups, entry / stop / target of the newest "
+                                   "live one, and the nearest support (buy area) and resistance (sell area)."),
+        "buy_sell_weak": st.toggle("Include weak (grade C) points", False),
         "liquidity": st.toggle("Liquidity pools + sweeps", True),
         "period_levels": st.toggle("Previous day/week/month high-low", True),
         "fib": st.toggle("Auto Fibonacci", True),
         "fib_ext": st.toggle("Fibonacci extensions", False),
         "emas": st.toggle("EMA 20 / 50 / 200", True),
+        "vwap": st.toggle("VWAP", True),
+        "volume_profile": st.toggle("Volume profile (POC / value area)", True),
+        "fvg_ob": st.toggle("Fair value gaps + order blocks", True),
         "structure": st.toggle("HH / HL / LH / LL labels", False),
         "patterns": st.toggle("Candle patterns", True),
         "patterns_at_zones_only": st.toggle("Patterns only at zones", True),
@@ -92,6 +103,17 @@ def main_view():
     d = sv.decimals_for(an.price)
     spec = TIMEFRAMES[tf]
     title = f"{symbol.upper()} · {tf}" + (" (demo)" if demo else "")
+    sub = f"{title} · {len(df)} candles · " + (f"live every {every}s" if live else "live off")
+    st.html(
+        '<div class="dash-head">'
+        f'<div><div class="dash-title">Overview</div><div class="dash-sub">{_html.escape(sub)}</div></div>'
+        '<div class="dash-chips">'
+        f'<span class="chip">{_html.escape(an.structure)}</span>'
+        f'<span class="chip">{_html.escape(an.regime)}</span>'
+        f'<span class="chip">RSI {an.rsi:.0f}</span>'
+        f'<span class="chip">ADX {an.adx:.0f}</span>'
+        '</div></div>'
+    )
 
     # ---- header metrics
     m = st.columns(7)
@@ -108,6 +130,11 @@ def main_view():
                 f"{(an.price / sup.high - 1) * 100:.1f} / {(res.low / an.price - 1) * 100:.1f}" if sup and res else
                 (f"{(an.price / sup.high - 1) * 100:.1f} / —" if sup else (f"— / {(res.low / an.price - 1) * 100:.1f}" if res else "—")),
                 help="% above the nearest support zone / % below the nearest resistance zone")
+
+    sb = brief(an)
+    items = "".join(f"<li>{_html.escape(x)}</li>" for x in sb["lines"])
+    st.html(f'<div class="sum-card {sb["tone"]}"><div class="sum-head">{_html.escape(sb["headline"])}</div>'
+            f'<ul>{items}</ul></div>')
 
     opts = dict(show, intraday=spec["intraday"], theme=theme, title=title, decimals=d,
                 key=f"{symbol.upper()}|{tf}")
@@ -128,18 +155,19 @@ def main_view():
                            mime="text/html", use_container_width=True)
 
     # ---- tabs
-    t1, t2, t3, t4, t5 = st.tabs(["🎯 Setups", "📊 Zones", "💧 Liquidity", "🌀 Fibonacci", "🧮 Trade planner"])
+    t1, t2, t3, t4, t5, t6 = st.tabs(["Setups", "Zones", "Liquidity", "Fibonacci", "Trade planner", "FVG & OB"])
 
     with t1:
         if an.setups:
-            rows = [{"Time": s.time, "Pattern": s.pattern, "Side": s.side, "Grade": s.grade,
+            rows = [{"Time": s.time, "Pattern": s.pattern, "Side": s.side, "Grade": s.grade, "Status": s.status,
                      "Entry": round(s.entry, d), "Stop": round(s.stop, d),
                      "Target": None if s.target is None else round(s.target, d), "R:R": s.rr,
                      "Why": "; ".join(s.reasons)} for s in reversed(an.setups)]
             st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True,
                          column_config={"Time": st.column_config.DatetimeColumn(format="DD MMM YY HH:mm")})
             st.caption("Grades follow the checklist: A+/A = with trend, right zone, R:R ≥ 2; B = counter-trend; "
-                       "C = poor location or R:R < 2. Entry = break of the signal candle; stop beyond it.")
+                       "C = poor location or R:R < 2. Entry = break of the signal candle; stop beyond it. "
+                       "Status: waiting = entry not reached; open = entry reached; cancelled = stop passed first.")
         else:
             st.info("No candle pattern at a zone in the last 15 candles. No setup is a valid answer.")
         recent = [p for p in an.patterns if p.at_zone or not show["patterns_at_zones_only"]][-12:]
@@ -225,6 +253,32 @@ def main_view():
             else:
                 st.success("Passes the R:R and sizing rules. Check trend, level and confirmation before acting.")
             st.caption("Before costs: spread, brokerage, taxes and slippage reduce real R:R, especially on short timeframes.")
+
+    with t6:
+        fvgs = [g for g in fair_value_gaps(df) if not g.filled]
+        obs = order_blocks(df, an.swings)
+        if fvgs:
+            st.dataframe(pd.DataFrame([{
+                "Formed": g.time, "Side": g.side, "Low": fmt(g.low, d), "High": fmt(g.high, d),
+                "Width %": round((g.high / g.low - 1) * 100, 2)} for g in reversed(fvgs)]),
+                hide_index=True, use_container_width=True)
+            st.caption("Unfilled fair value gaps (3-candle imbalances) — dashed bands on the chart.")
+        else:
+            st.info("No unfilled fair value gaps in the recent window.")
+        if obs:
+            st.dataframe(pd.DataFrame([{
+                "Formed": b.time, "Side": "demand (bullish)" if b.side == "bullish" else "supply (bearish)",
+                "Low": fmt(b.low, d), "High": fmt(b.high, d), "Touched": "yes" if b.touched else ""}
+                for b in reversed(obs)]), hide_index=True, use_container_width=True)
+            st.caption("Order blocks = swing candles whose move away held and was never closed through — dashed bands on the chart.")
+        else:
+            st.info("No live order blocks in the recent window.")
+        vp = volume_profile(df)
+        if vp:
+            c = st.columns(3)
+            c[0].metric("POC", fmt(vp["poc"], d))
+            c[1].metric("Value area low", fmt(vp["va_low"], d))
+            c[2].metric("Value area high", fmt(vp["va_high"], d))
 
 
 view = st.fragment(run_every=every if live else None)(main_view)

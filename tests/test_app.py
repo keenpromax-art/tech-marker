@@ -30,3 +30,25 @@ def test_scanner_page_demo():
     at.button[0].click().run()
     assert not at.exception, at.exception
     assert at.session_state["scan"] is not None and len(at.session_state["scan"]) > 0
+
+
+def test_heatmap_page_demo():
+    at = AppTest.from_file(str(ROOT / "pages" / "3_Heatmap.py"), default_timeout=180)
+    at.run()
+    _demo_toggle(at).set_value(True).run()
+    at.button[0].click().run()
+    assert not at.exception, at.exception
+    assert len(at.session_state["heat"]) > 0
+
+
+def test_backtest_page_demo():
+    at = AppTest.from_file(str(ROOT / "pages" / "2_Backtest.py"), default_timeout=300)
+    at.run()
+    _demo_toggle(at).set_value(True).run()
+    at.text_area[0].set_value("AAA\nBBB").run()
+    at.button[0].click().run()
+    assert not at.exception, at.exception
+    assert not at.session_state["bt"]["errors"] and len(at.session_state["bt"]["trades"]) > 0
+    next(t for t in at.toggle if t.label.startswith("Include weak")).set_value(True).run()
+    assert not at.exception, at.exception
+    assert any(m.label == "Reached target" for m in at.metric)
