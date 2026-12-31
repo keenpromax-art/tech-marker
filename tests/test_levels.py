@@ -320,6 +320,7 @@ def test_chart_payload_includes_profile_vwap_and_fvg_ob():
     p = build_payload(df, an, {"volume_profile": True, "vwap": True, "fvg_ob": True})
     assert p["vp"] is not None and p["vp"]["bars"]
     assert len(p["vwap"]) == len(df)
-    assert isinstance(p["fvgs"], list) and isinstance(p["obs"], list)
+    assert isinstance(p["fvgs"], list) and len(p["fvgs"]) <= 2
+    assert isinstance(p["obs"], list) and len(p["obs"]) <= 2
     off = build_payload(df, an, {})
     assert off["vp"] is None and off["vwap"] == [] and off["fvgs"] == [] and off["obs"] == []
